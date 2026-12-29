@@ -161,8 +161,108 @@ def endpoints(repo):
     require(len(repo)<=len(UPSTREAM),"Use a shorter repository name (owner/name <= 25 characters)")
     return {("https://api.github.com/repos/"+UPSTREAM+s).encode():("https://api.github.com/repos/"+repo+s).encode() for s in SUFFIXES}
 
+def method_codes(d, strings, cl, method):
+    """Find code items by DEX class and method name, never a file offset."""
+    _,typeoff=struct.unpack_from("<II",d,64);_,methoff=struct.unpack_from("<II",d,88)
+    clsz,cloff=struct.unpack_from("<II",d,96)
+    for i in range(clsz):
+        type_idx=u32(d,cloff+i*32)
+        if strings[u32(d,typeoff+type_idx*4)][2].decode()!=cl:continue
+        p=u32(d,cloff+i*32+24)
+        if not p:continue
+        counts=[]
+        for _ in range(4):v,p=uleb(d,p);counts.append(v)
+        for _ in range(sum(counts[:2])):_,p=uleb(d,p);_,p=uleb(d,p)
+        for count in counts[2:]:
+            mi=0
+            for _ in range(count):
+                v,p=uleb(d,p);mi+=v;_,p=uleb(d,p);co,p=uleb(d,p)
+                if strings[u32(d,methoff+mi*8+4)][2].decode()==method and co:yield co
+
+def patch_compose_updater(d,b,strings,repo,release_string):
+    """Redirect the Compose GithubReleases singleton's dynamic API URLs.
+
+    The legacy updater has fixed strings, whereas this singleton builds URLs
+    from owner/repo/tag arguments. Reuse the already patched legacy release
+    endpoint; take its repository prefix with String.substring(0, end). Keep
+    the existing tag/latest suffixes, coroutine arguments, code item sizes and
+    branch targets. The original bytecode blocks must match exactly.
+    """
+    cls="Lcom/lagradost/cloudstream3/ui/settings/GithubReleases;"
+    factory="Lcom/lagradost/cloudstream3/MainActivityScreen;"
+    def type_name(i):
+        return strings[u32(d,typeoff+i*4)][2].decode()
+    def unique(items,msg):
+        items=list(items);require(len(items)==1,msg);return items[0]
+    typlen,typeoff=struct.unpack_from("<II",d,64)
+    methlen,methoff=struct.unpack_from("<II",d,88)
+    _,protooff=struct.unpack_from("<II",d,72)
+    def str_id(value):
+        return unique((i for i,(_,_,s) in enumerate(strings) if s==value),"Missing/duplicate string: "+repr(value))
+    def type_id(value):
+        return unique((i for i in range(typlen) if type_name(i)==value),"Missing/duplicate type: "+value)
+    def method_id(cl,name,params,ret):
+        hits=[]
+        for i in range(methlen):
+            ci,pi,ni=struct.unpack_from("<HHI",d,methoff+i*8)
+            if type_name(ci)!=cl or strings[ni][2].decode()!=name:continue
+            pp=protooff+12*pi
+            if type_name(u32(d,pp+4))!=ret:continue
+            pa=u32(d,pp+8)
+            args=tuple(type_name(u16(d,pa+4+2*j)) for j in range(u32(d,pa))) if pa else ()
+            if args==params:hits.append(i)
+        return unique(hits,"Missing/duplicate method: "+cl+name+repr(params))
+    def pack(xs):return struct.pack("<"+"H"*len(xs),*xs)
+    def code(method):
+        co=unique(method_codes(d,strings,cls,method),"Compose updater code missing or ambiguous: "+method)
+        require(u16(d,co+6)==0,"Unexpected protected code block in "+method)
+        return co+16,d[co+16:co+16+2*u32(d,co+12)]
+    def replace(method,original,replacement,expected):
+        start,data=code(method);old=pack(original);new=pack(replacement)
+        require(len(new)<=len(old),"Replacement does not fit")
+        hits=[m.start() for m in re.finditer(re.escape(old),data) if m.start()%2==0]
+        require(len(hits)==expected,"Unexpected Compose URL construction in "+method)
+        for pos in hits:
+            require(bytes(b[start+pos:start+pos+len(old)])==old,"Overlapping Compose updater patch")
+            b[start+pos:start+pos+len(old)]=new+bytes(len(old)-len(new))
+    # Confirm that the singleton is supplied to the main app updater.
+    flen,foff=struct.unpack_from("<II",d,80)
+    fi=unique((i for i in range(flen) if type_name(u16(d,foff+8*i))==cls and strings[u32(d,foff+8*i+4)][2]==b"INSTANCE"),"Compose singleton missing")
+    refs=[]
+    for m in re.finditer(b"\x62."+re.escape(struct.pack("<H",fi)),d,re.S):
+        if m.start()%2==0:
+            owner=dex_method_at(d,strings,m.start())
+            if owner:refs.append(owner)
+    require(refs==[(factory,"githubViewModel$lambda$0$0")],"Compose singleton has unexpected callers")
+    prefix=str_id(b"https://api.github.com/repos/")
+    slash=str_id(b"/")
+    suffix=str_id(b"/git/ref/tags/")
+    builder="Ljava/lang/StringBuilder;";string="Ljava/lang/String;"
+    bt=type_id(builder)
+    init=method_id(builder,"<init>",(string,),"V")
+    append=method_id(builder,"append",(string,),builder)
+    substr=method_id(string,"substring",("I","I"),string)
+    base_len=len("https://api.github.com/repos/"+repo)
+    # getRelease: common prefix, then two branches for tag/latest.
+    replace("getRelease",[0x061a,prefix,0x0238,0x001f],[0x061a,release_string,0x0238,0x001f],1)
+    old=[0x0822,bt,0x2070,init,0x0068,0x206e,append,0x0008,0x206e,append,0x0038,0x206e,append,0x0018]
+    new=[0x0813,base_len,0x0312,0,0,0x306e,substr,0x0836,0x060c,0x0822,bt,0x2070,init,0x0068]
+    replace("getRelease",old,new,2)
+    # getSha: prefix and owner/repo append block; retain parameter moves for
+    # the coroutine spill instructions, and retain the tag path construction.
+    old=[0x0322,bt,0x051a,prefix,0x2070,init,0x0053,0x0508,0x0014,
+         0x206e,append,0x0053,0x061a,slash,0x206e,append,0x0063,0x0608,0x0015,
+         0x206e,append,0x0063,0x071a,suffix]
+    new=[0x051a,release_string,0x0613,base_len,0x0712,0,0,
+         0x306e,substr,0x0675,0x050c,0x0322,bt,0x2070,init,0x0053,
+         0x0508,0x0014,0x0608,0x0015,0,0,0x071a,suffix]
+    require(len(old)==len(new),"Compose SHA patch length mismatch")
+    replace("getSha",old,new,1)
+    return 3
+
+
 def patch_dex(d,repo):
-    expect=endpoints(repo); found={"orange":0,"url":0}
+    expect=endpoints(repo); found={"orange":0,"url":0,"compose":0}
     # Avoid traversing large DEX string/method tables unless a target is present.
     if not any(i in d for i in [OLD,*expect]):return d,found
     require(d[:4]==b"dex\n","Unsupported DEX")
@@ -180,6 +280,12 @@ def patch_dex(d,repo):
         b[start:end]=value;found["url"]+=1
     for i,value in replacements.items():
         require((i==0 or replacements.get(i-1,strings[i-1][2])<value) and (i+1==len(strings) or value<replacements.get(i+1,strings[i+1][2])),"DEX string ordering would change")
+    # Both legacy endpoints and the Compose updater share this DEX. Fail closed
+    # when the additional updater path changes or is absent.
+    if b"Lcom/lagradost/cloudstream3/ui/settings/GithubReleases;" in d:
+        release_id=[i for i,v in replacements.items() if v.startswith(("https://api.github.com/repos/"+repo+"/releases").encode())]
+        require(len(release_id)==1,"Compose updater requires the legacy release URL string")
+        found["compose"]=patch_compose_updater(d,b,strings,repo,release_id[0])
     for m in re.finditer(re.escape(OLD),d):
         p=m.start()
         require(p>=2 and p%2==0 and d[p-2]==0x18 and d[p+4:p+8]==bytes(4),"Unexpected orange constant instruction")
@@ -218,7 +324,7 @@ def build(src,out,repo,kit_data,password,revision=None,channel_revision=None):
     require(verify_v2(src.read_bytes())==UPSTREAM_CERT,"Official signing certificate mismatch")
     key,cert,_=pkcs12.load_key_and_certificates(kit_data,password.encode())
     require(key is not None and cert.fingerprint(hashes.SHA256()).hex()==ORANGE_CERT,"Incorrect Orange signing key")
-    counts={"orange":0,"url":0}; changed={};sections=[]
+    counts={"orange":0,"url":0,"compose":0}; changed={};sections=[]
     if channel_revision is not None:require(re.fullmatch("[0-9a-f]{40}",channel_revision) is not None,"Invalid Orange channel revision")
     with tempfile.TemporaryDirectory() as td:
         aligned=pathlib.Path(td)/"aligned.apk"
@@ -247,7 +353,7 @@ def build(src,out,repo,kit_data,password,revision=None,channel_revision=None):
                     if base%align:j.extra+=struct.pack("<HH",0xd935,(-base-4)%align)+bytes((-base-4)%align)
                 b.writestr(j,d,compress_type=j.compress_type,compresslevel=6)
             require(channel_revision is None or "assets/git-hash.txt" in changed,"Missing updater revision asset")
-            require(counts=={"orange":1,"url":2},"Theme/updater layout changed; manual review required: "+repr(counts))
+            require(counts=={"orange":1,"url":2,"compose":3},"Theme/updater layout changed; manual review required: "+repr(counts))
             manifest=mh+b"".join(sec for _,sec in sections)
             sf=b"Signature-Version: 1.0\r\nCreated-By: CloudStream Orange\r\nX-Android-APK-Signed: 2\r\n"+header("SHA-256-Digest-Manifest",b64hash(manifest))+header("SHA-256-Digest-Manifest-Main-Attributes",b64hash(mh))+b"\r\n"
             sf+=b"".join(header("Name",n.encode())+header("SHA-256-Digest",b64hash(sec))+b"\r\n" for n,sec in sections)
