@@ -120,6 +120,118 @@ def patch_resources(a):
     require(set(names.values())=={("color","colorPrimaryOrange"),("style","OverlayPrimaryColorOrange")},"Expected resource names not found")
     return a.replace(OLD,NEW)
 
+# Glass colors are ARGB, with alpha intentionally below FF. AMOLED page
+# background, primary orange, text colors, and non-AMOLED theme values stay put.
+GLASS_TOP = 0xC72D2A29
+GLASS_BOTTOM = 0xD9171514
+
+def named_resources(a, wanted):
+    """Resolve only the named table entries, including config variants."""
+    p=12; result={}
+    while p<len(a):
+        t,h,n=struct.unpack_from("<HHI",a,p)
+        require(n>=h>=8,"Invalid resource chunk")
+        if t==0x200:
+            keys=p+u32(a,p+276);types=p+u32(a,p+268);q=p+h
+            while q<p+n:
+                tt,hh,nn=struct.unpack_from("<HHI",a,q)
+                require(nn>=hh>=8,"Invalid resource type chunk")
+                if tt==0x201:
+                    tid=a[q+8];flags=a[q+9];typ=string_pool(a,types,tid-1)
+                    if any(k[0]==typ for k in wanted):
+                        num=u32(a,q+12);start=q+u32(a,q+16);loc=q+hh
+                        if flags&1: offsets=((u16(a,loc+4*i),4*u16(a,loc+4*i+2)) for i in range(num))
+                        elif flags&2: offsets=((i,4*u16(a,loc+2*i)) for i in range(num) if u16(a,loc+2*i)!=65535)
+                        else:
+                            require(flags==0,"Unsupported resource table encoding")
+                            offsets=((i,u32(a,loc+4*i)) for i in range(num) if u32(a,loc+4*i)!=0xffffffff)
+                        for i,off in offsets:
+                            e=start+off;name=string_pool(a,keys,u32(a,e+4))
+                            if (typ,name) in wanted:
+                                rid=(u32(a,p+8)<<24)|(tid<<16)|i
+                                result.setdefault((typ,name),[]).append((rid,e))
+                q+=nn
+        p+=n
+    require(set(result)==wanted,"Missing named menu resources: "+repr(wanted-set(result)))
+    return result
+
+def patch_legacy_aerogel(a):
+    attrs={"boxItemBackground","primaryGrayBackground","primaryBlackBackground","backgroundTint"}
+    wanted={("attr",n) for n in attrs}|{("style",n) for n in ("AmoledMode","AppModalStyle","PopupMenu")}|{("color","black"),("drawable","dialog__window_background")}
+    named=named_resources(a,wanted)
+    def rid(k):
+        ids={r for r,_ in named[k]};require(len(ids)==1,"Ambiguous resource "+repr(k));return ids.pop()
+    b=bytearray(a)
+    def change(style,attr,old_type,old_val,new_type,new_val):
+        for _,e in named[("style",style)]:
+            require(u16(a,e+2)&1,"Expected style map")
+            loc=e+u16(a,e);count=u32(a,e+12)
+            hits=[loc+12*j for j in range(count) if u32(a,loc+12*j)==attr]
+            require(len(hits)==1,"Unexpected menu style attribute: "+style)
+            q=hits[0];require(a[q+7]==old_type and u32(a,q+8)==old_val,"Unexpected menu style value: "+style)
+            b[q+7]=new_type;struct.pack_into("<I",b,q+8,new_val)
+    box=rid(("attr","boxItemBackground"));gray=rid(("attr","primaryGrayBackground"));blackbg=rid(("attr","primaryBlackBackground"))
+    black=rid(("color","black"))
+    change("AmoledMode",box,1,black,0x1c,GLASS_BOTTOM)
+    change("AmoledMode",gray,1,black,0x1c,GLASS_TOP)
+    change("AppModalStyle",rid(("attr","backgroundTint")),2,blackbg,2,box)
+    change("PopupMenu",0x0101046b,2,blackbg,2,box)
+    files=set()
+    for _,e in named[("drawable","dialog__window_background")]:
+        q=e+u16(a,e); require(not u16(a,e+2)&9 and a[q+3]==3,"Menu drawable path changed")
+        files.add(string_pool(a,12,u32(a,q+4)))
+    require(len(files)==1,"Unexpected dialog drawable variants")
+    return bytes(b),files.pop(),(box,gray,blackbg)
+
+def glass_dialog_xml(a,attrs):
+    """Rebuild the legacy rounded alert drawable as a theme-aware gradient.
+
+    Keep the original inset/shape hierarchy and radius; use themed color
+    attributes so non-AMOLED palettes retain their own light/dark colors.
+    """
+    box,gray,blackbg=attrs
+    p=8;pool=None;nodes=[]
+    while p<len(a):
+        t,h,n=struct.unpack_from("<HHI",a,p);require(n>=h>=8 and p+n<=len(a),"Invalid dialog XML")
+        if t==1:pool=p
+        if t==0x102:
+            require(pool is not None,"Missing XML strings")
+            tag=string_pool(a,pool,u32(a,p+20));start=p+16+u16(a,p+24);size=u16(a,p+26);count=u16(a,p+28)
+            values=[]
+            for j in range(count):
+                q=start+size*j
+                values.append((string_pool(a,pool,u32(a,q+4)),a[q+15],u32(a,q+16)))
+            nodes.append((tag,values))
+        p+=n
+    require(nodes==[("inset",[]),("shape",[("shape",16,0)]),("corners",[("radius",5,0xa01)]),("solid",[("color",2,blackbg)])],"Unexpected original dialog drawable")
+    # Android framework resource IDs for the standard GradientDrawable attrs.
+    names=["color","width","radius","shape","startColor","endColor","angle","android","http://schemas.android.com/apk/res/android","inset","shape","corners","gradient","stroke"]
+    # The attribute name 'shape' and element 'shape' use the same string.
+    names=list(dict.fromkeys(names)); idx={n:i for i,n in enumerate(names)}
+    ids=[0x010101a5,0x01010159,0x010101a8,0x0101019a,0x0101019d,0x0101019e,0x010101a0]
+    data=b"";offs=[]
+    for name in names:
+        v=name.encode();offs.append(len(data));data+=bytes([len(name),len(v)])+v+b"\0"
+    data+=bytes((-len(data))%4)
+    def chunk(t,h,body):return struct.pack("<HHI",t,h,8+len(body))+body
+    sp=chunk(1,28,struct.pack("<5I",len(names),0,0x100,28+4*len(names),0)+b"".join(U32(o) for o in offs)+data)
+    rm=chunk(0x180,8,b"".join(U32(x) for x in ids))
+    none=0xffffffff;ns=idx[names[8]]
+    def node(t,body):return chunk(t,16,U32(1)+U32(none)+body)
+    def start(name,values=()):
+        # Attributes sorted by resource ID as required by AssetManager.
+        v=b""
+        for key,typ,val in sorted(values,key=lambda x:ids[idx[x[0]]]):
+            v+=struct.pack("<IIIHBBI",ns,idx[key],none,8,0,typ,val)
+        return node(0x102,struct.pack("<II6H",none,idx[name],20,20,len(values),0,0,0)+v)
+    def end(name):return node(0x103,struct.pack("<II",none,idx[name]))
+    body=sp+rm+node(0x100,struct.pack("<II",idx["android"],ns))
+    body+=start("inset")+start("shape",[("shape",16,0)])+start("corners",[("radius",5,0xa01)])+end("corners")
+    body+=start("gradient",[("startColor",2,gray),("endColor",2,box),("angle",4,0x43870000)])+end("gradient")
+    body+=start("stroke",[("width",5,0x101),("color",0x1c,0x33ffffff)])+end("stroke")
+    body+=end("shape")+end("inset")+node(0x101,struct.pack("<II",idx["android"],ns))
+    return chunk(3,8,body)
+
 def uleb(d,p):
     value=shift=0
     while True:
@@ -261,10 +373,54 @@ def patch_compose_updater(d,b,strings,repo,release_string):
     return 3
 
 
+def patch_compose_aerogel(d,b,strings):
+    """Keep AMOLED background/surface black; make the two menu roles glass.
+
+    Explicit CloudStream dialogs previously requested the page background
+    instead of a menu role. Point their existing color getter at surfaceVariant.
+    """
+    prefix="Lcom/lagradost/cloudstream4/theme/"
+    _,to=struct.unpack_from("<II",d,64);mn,mo=struct.unpack_from("<II",d,88)
+    fn,fo=struct.unpack_from("<II",d,80)
+    def typename(i):return strings[u32(d,to+4*i)][2].decode()
+    def name_at(base,i):return strings[u32(d,base+8*i+4)][2].decode()
+    def find(base,count,cls,name):
+        matches=[i for i in range(count) if typename(u16(d,base+8*i))==cls and name_at(base,i)==name]
+        require(len(matches)==1,"Missing/ambiguous glass symbol: "+cls+name);return matches[0]
+    def method(cls,name):return find(mo,mn,cls,name)
+    def code(cls,name):
+        hits=list(method_codes(d,strings,cls,name));require(len(hits)==1,"Missing/ambiguous glass method: "+cls+name)
+        off=hits[0];return off+16,struct.unpack_from("<"+"H"*u32(d,off+12),d,off+16)
+    def words(xs):return struct.pack("<"+"H"*len(xs),*xs)
+    scheme=prefix+"SchemeKt;";palette=prefix+"CloudStreamPalette;";colors=prefix+"CloudStreamColorScheme;"
+    pos,w=code(scheme,"amoledScheme")
+    field=find(fo,fn,palette,"INSTANCE");getter=method(palette,"getAmoledBlack-0d7_KjU")
+    block=lambda reg:(0x0062,field,0x106e,getter,0,0x000b|(reg<<8))
+    require(w[:4]==(0x0071,method(scheme,"darkScheme"),0,0x010c) and w[4:28]==block(2)+block(6)+block(4)+block(8),"AMOLED color layout changed")
+    require(w[28:]==(0x1513,0x3f0,0x1613,0,0x0a16,0,0x0c16,0,0x0e16,0,0x1016,0,0x1216,0,0x1413,0,0x1677,method(colors,"copy-_k93930$default"),1,0x000c,0x0011),"AMOLED copy layout changed")
+    # Compose's sRGB Color stores ARGB in the high 32 bits of its packed long.
+    for start,reg,argb in ((16,4,GLASS_TOP),(22,8,GLASS_BOTTOM)):
+        original=words(w[start:start+6]);new=struct.pack("<HQH",0x18|(reg<<8),argb<<32,0)
+        require(len(original)==len(new)==12,"Glass block size changed")
+        b[pos+2*start:pos+2*start+12]=new
+    m3="Landroidx/compose/material3/ColorScheme;"
+    old=method(m3,"getBackground-0d7_KjU");new=method(m3,"getSurfaceVariant-0d7_KjU")
+    targets=[
+        ("Lcom/lagradost/cloudstream3/ui/settings/logcat/LogcatDialogKt;","LogcatDialog"),
+        ("Lcom/lagradost/cloudstream4/compose/ColorDialogKt;","ColorDialog-3IgeMak"),
+        *[("Lcom/lagradost/cloudstream4/compose/DialogKt;",n) for n in ("ActionDialog","MultiSelectDialog-Ucaj_58","SingleSelectDialog-7nSa28Y","SingleSelectDialog-Ucaj_58")],
+    ]
+    for cls,name in targets:
+        pos,w=code(cls,name)
+        matches=[i for i in range(len(w)-3) if w[i]==0x106e and w[i+1]==old and w[i+2]<16 and w[i+3]&255==0x0b]
+        require(len(matches)==1,"Dialog color call changed: "+name)
+        struct.pack_into("<H",b,pos+2*(matches[0]+1),new)
+    return 2+len(targets)
+
 def patch_dex(d,repo):
-    expect=endpoints(repo); found={"orange":0,"url":0,"compose":0}
+    expect=endpoints(repo); found={"orange":0,"url":0,"compose":0,"aerogel":0}
     # Avoid traversing large DEX string/method tables unless a target is present.
-    if not any(i in d for i in [OLD,*expect]):return d,found
+    if not any(i in d for i in [OLD,*expect,b"Lcom/lagradost/cloudstream4/theme/SchemeKt;"]):return d,found
     require(d[:4]==b"dex\n","Unsupported DEX")
     require(d[12:32]==hashlib.sha1(d[32:]).digest() and u32(d,8)==zlib.adler32(d[12:])&0xffffffff,"Invalid input DEX checksums")
     strings=dex_strings(d); b=bytearray(d); replacements={}
@@ -286,6 +442,8 @@ def patch_dex(d,repo):
         release_id=[i for i,v in replacements.items() if v.startswith(("https://api.github.com/repos/"+repo+"/releases").encode())]
         require(len(release_id)==1,"Compose updater requires the legacy release URL string")
         found["compose"]=patch_compose_updater(d,b,strings,repo,release_id[0])
+    if b"Lcom/lagradost/cloudstream4/theme/SchemeKt;" in d and list(method_codes(d,strings,"Lcom/lagradost/cloudstream4/theme/SchemeKt;","amoledScheme")):
+        found["aerogel"]=patch_compose_aerogel(d,b,strings)
     for m in re.finditer(re.escape(OLD),d):
         p=m.start()
         require(p>=2 and p%2==0 and d[p-2]==0x18 and d[p+4:p+8]==bytes(4),"Unexpected orange constant instruction")
@@ -324,13 +482,15 @@ def build(src,out,repo,kit_data,password,revision=None,channel_revision=None):
     require(verify_v2(src.read_bytes())==UPSTREAM_CERT,"Official signing certificate mismatch")
     key,cert,_=pkcs12.load_key_and_certificates(kit_data,password.encode())
     require(key is not None and cert.fingerprint(hashes.SHA256()).hex()==ORANGE_CERT,"Incorrect Orange signing key")
-    counts={"orange":0,"url":0,"compose":0}; changed={};sections=[]
+    counts={"orange":0,"url":0,"compose":0,"aerogel":0}; changed={};sections=[]
     if channel_revision is not None:require(re.fullmatch("[0-9a-f]{40}",channel_revision) is not None,"Invalid Orange channel revision")
     with tempfile.TemporaryDirectory() as td:
         aligned=pathlib.Path(td)/"aligned.apk"
         with zipfile.ZipFile(src) as a,zipfile.ZipFile(aligned,"w",allowZip64=False) as b:
             info=manifest_info(a)
             require(revision is None or info["revision"]==revision,"APK and official tag revision differ")
+            resources,glass_path,glass_attrs=patch_legacy_aerogel(patch_resources(a.read("resources.arsc")))
+            require(glass_path in a.namelist(),"Menu drawable not present")
             mh=b"Manifest-Version: 1.0\r\nCreated-By: CloudStream Orange\r\n\r\n"
             for i in a.infolist():
                 if is_signature(i.filename):continue
@@ -339,7 +499,9 @@ def build(src,out,repo,kit_data,password,revision=None,channel_revision=None):
                     require(d==info["revision"][:7].encode(),"Unexpected embedded updater revision")
                     d=channel_revision[:7].encode();changed[i.filename]=hashlib.sha256(d).hexdigest()
                 elif i.filename=="resources.arsc":
-                    d=patch_resources(d);changed[i.filename]=hashlib.sha256(d).hexdigest();j.compress_type=zipfile.ZIP_STORED
+                    d=resources;changed[i.filename]=hashlib.sha256(d).hexdigest();j.compress_type=zipfile.ZIP_STORED
+                elif i.filename==glass_path:
+                    d=glass_dialog_xml(d,glass_attrs);changed[i.filename]=hashlib.sha256(d).hexdigest()
                 elif re.fullmatch(r"classes\d*\.dex",i.filename):
                     d2,hits=patch_dex(d,repo)
                     for k,v in hits.items():counts[k]+=v
@@ -353,7 +515,8 @@ def build(src,out,repo,kit_data,password,revision=None,channel_revision=None):
                     if base%align:j.extra+=struct.pack("<HH",0xd935,(-base-4)%align)+bytes((-base-4)%align)
                 b.writestr(j,d,compress_type=j.compress_type,compresslevel=6)
             require(channel_revision is None or "assets/git-hash.txt" in changed,"Missing updater revision asset")
-            require(counts=={"orange":1,"url":2,"compose":3},"Theme/updater layout changed; manual review required: "+repr(counts))
+            require(glass_path in changed,"Menu drawable was not patched")
+            require(counts=={"orange":1,"url":2,"compose":3,"aerogel":8},"Theme/updater layout changed; manual review required: "+repr(counts))
             manifest=mh+b"".join(sec for _,sec in sections)
             sf=b"Signature-Version: 1.0\r\nCreated-By: CloudStream Orange\r\nX-Android-APK-Signed: 2\r\n"+header("SHA-256-Digest-Manifest",b64hash(manifest))+header("SHA-256-Digest-Manifest-Main-Attributes",b64hash(mh))+b"\r\n"
             sf+=b"".join(header("Name",n.encode())+header("SHA-256-Digest",b64hash(sec))+b"\r\n" for n,sec in sections)
@@ -379,7 +542,7 @@ def build(src,out,repo,kit_data,password,revision=None,channel_revision=None):
             require(b.getinfo("resources.arsc").compress_type==0,"Compressed resources")
         out.parent.mkdir(parents=True,exist_ok=True)
         temp=out.with_suffix(".apk.tmp");temp.write_bytes(raw);temp.replace(out)
-    info.update({"channel_revision":channel_revision or info["revision"],"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw),"signature_sha256":ORANGE_CERT,"update_repo":repo,"color":"#F74008","patch_counts":{"resources":2,**counts}})
+    info.update({"channel_revision":channel_revision or info["revision"],"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw),"signature_sha256":ORANGE_CERT,"update_repo":repo,"color":"#F74008","menu_style":"AMOLED aerogel (translucent, no live blur)","patch_counts":{"resources":2,"legacy_aerogel":5,**counts}})
     return info
 
 def main():
