@@ -214,11 +214,12 @@ def sign_v2(raw,key,cert):
     eo=bytearray(raw[e:]);struct.pack_into("<I",eo,16,c+len(block))
     return raw[:c]+block+raw[c:e]+eo
 
-def build(src,out,repo,kit_data,password,revision=None):
+def build(src,out,repo,kit_data,password,revision=None,channel_revision=None):
     require(verify_v2(src.read_bytes())==UPSTREAM_CERT,"Official signing certificate mismatch")
     key,cert,_=pkcs12.load_key_and_certificates(kit_data,password.encode())
     require(key is not None and cert.fingerprint(hashes.SHA256()).hex()==ORANGE_CERT,"Incorrect Orange signing key")
     counts={"orange":0,"url":0}; changed={};sections=[]
+    if channel_revision is not None:require(re.fullmatch("[0-9a-f]{40}",channel_revision) is not None,"Invalid Orange channel revision")
     with tempfile.TemporaryDirectory() as td:
         aligned=pathlib.Path(td)/"aligned.apk"
         with zipfile.ZipFile(src) as a,zipfile.ZipFile(aligned,"w",allowZip64=False) as b:
@@ -228,7 +229,10 @@ def build(src,out,repo,kit_data,password,revision=None):
             for i in a.infolist():
                 if is_signature(i.filename):continue
                 d=a.read(i);j=copy.copy(i)
-                if i.filename=="resources.arsc":
+                if i.filename=="assets/git-hash.txt" and channel_revision is not None:
+                    require(d==info["revision"][:7].encode(),"Unexpected embedded updater revision")
+                    d=channel_revision[:7].encode();changed[i.filename]=hashlib.sha256(d).hexdigest()
+                elif i.filename=="resources.arsc":
                     d=patch_resources(d);changed[i.filename]=hashlib.sha256(d).hexdigest();j.compress_type=zipfile.ZIP_STORED
                 elif re.fullmatch(r"classes\d*\.dex",i.filename):
                     d2,hits=patch_dex(d,repo)
@@ -242,6 +246,7 @@ def build(src,out,repo,kit_data,password,revision=None):
                     base=b.fp.tell()+30+len(j.filename.encode())+len(j.extra)
                     if base%align:j.extra+=struct.pack("<HH",0xd935,(-base-4)%align)+bytes((-base-4)%align)
                 b.writestr(j,d,compress_type=j.compress_type,compresslevel=6)
+            require(channel_revision is None or "assets/git-hash.txt" in changed,"Missing updater revision asset")
             require(counts=={"orange":1,"url":2},"Theme/updater layout changed; manual review required: "+repr(counts))
             manifest=mh+b"".join(sec for _,sec in sections)
             sf=b"Signature-Version: 1.0\r\nCreated-By: CloudStream Orange\r\nX-Android-APK-Signed: 2\r\n"+header("SHA-256-Digest-Manifest",b64hash(manifest))+header("SHA-256-Digest-Manifest-Main-Attributes",b64hash(mh))+b"\r\n"
@@ -268,18 +273,18 @@ def build(src,out,repo,kit_data,password,revision=None):
             require(b.getinfo("resources.arsc").compress_type==0,"Compressed resources")
         out.parent.mkdir(parents=True,exist_ok=True)
         temp=out.with_suffix(".apk.tmp");temp.write_bytes(raw);temp.replace(out)
-    info.update({"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw),"signature_sha256":ORANGE_CERT,"update_repo":repo,"color":"#F74008","patch_counts":{"resources":2,**counts}})
+    info.update({"channel_revision":channel_revision or info["revision"],"sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw),"signature_sha256":ORANGE_CERT,"update_repo":repo,"color":"#F74008","patch_counts":{"resources":2,**counts}})
     return info
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument("source",type=pathlib.Path);p.add_argument("output",type=pathlib.Path);p.add_argument("--repo",required=True);p.add_argument("--revision");p.add_argument("--signing-kit",type=pathlib.Path);p.add_argument("--metadata",type=pathlib.Path,required=True);args=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument("source",type=pathlib.Path);p.add_argument("output",type=pathlib.Path);p.add_argument("--repo",required=True);p.add_argument("--revision");p.add_argument("--channel-revision",default=os.environ.get("CS_CHANNEL_REVISION"));p.add_argument("--signing-kit",type=pathlib.Path);p.add_argument("--metadata",type=pathlib.Path,required=True);args=p.parse_args()
     if args.signing_kit:
         with zipfile.ZipFile(args.signing_kit) as z:
             data=z.read("CloudStream_Orange.p12")
             password=re.search(r"PKCS12 password: ([^\r\n]+)",z.read("PRIVATE_README.txt").decode()).group(1)
     else:
         data=base64.b64decode(os.environ["CS_SIGNING_P12_B64"],validate=True);password=os.environ["CS_SIGNING_PASSWORD"]
-    result=build(args.source,args.output,args.repo,data,password,args.revision)
+    result=build(args.source,args.output,args.repo,data,password,args.revision,args.channel_revision)
     args.metadata.write_text(json.dumps(result,indent=2)+"\n")
     print(json.dumps(result,indent=2))
 

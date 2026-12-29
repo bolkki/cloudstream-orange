@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish exactly one prerelease APK; point the tag to its upstream source commit."""
+"""Publish exactly one prerelease APK; point the annotated tag to this repository with upstream attribution."""
 import hashlib, json, os, pathlib, subprocess, sys, urllib.request, urllib.parse, urllib.error
 
 def run(*args):
@@ -33,16 +33,18 @@ def upload(rel,filename,content_type,data):
 def main():
     root=pathlib.Path(sys.argv[1]);meta=json.loads((root/"build-info.json").read_text())
     upstream=json.loads((root/"upstream-meta.json").read_text());repo=os.environ["GITHUB_REPOSITORY"];sha=meta["revision"]
-    assert sha==upstream["revision"] and meta["update_repo"]==repo
+    channel=meta["channel_revision"]
+    assert sha==upstream["revision"] and channel==upstream["channel_revision"] and meta["update_repo"]==repo
+    assert channel==os.environ["CS_CHANNEL_REVISION"] and sha==os.environ["CS_REVISION"]
     apk=(root/"app-prerelease-release.apk").read_bytes()
     assert hashlib.sha256(apk).hexdigest()==meta["sha256"]
     prefix="repos/"+repo
     # Verify that we still have the expected upstream tag; refuse a moving input.
     ref=api("repos/recloudstream/cloudstream/git/ref/tags/pre-release")
     if ref["object"]["sha"]!=sha:raise RuntimeError("Upstream moved during build; retry next run")
-    # No shallow push: fetch the upstream source history for an exact lightweight tag.
-    run("git","fetch","--no-tags","https://github.com/recloudstream/cloudstream.git",sha)
-    run("git","cat-file","-e",sha+"^{commit}")
+    # This annotated tag refers to an existing commit in our repository. No upstream
+    # workflow files are imported and no extra token permissions are necessary.
+    run("git","cat-file","-e",channel+"^{tag}")
     release=api(prefix+"/releases/tags/pre-release")
     if release and release.get("draft"):raise RuntimeError("Unexpected draft release; manual review required")
     # Previous build metadata guards version code against accidental downgrades.
@@ -51,16 +53,18 @@ def main():
         for asset in info_assets:
             with urllib.request.urlopen(asset["browser_download_url"],timeout=30) as response:
                 previous=json.load(response)
+            if previous["channel_revision"][:7]==channel[:7] and previous["channel_revision"]!=channel:raise RuntimeError("Short channel revision collision")
             if meta["version_code"]<previous["version_code"]:raise RuntimeError("Refusing a lower version code")
     public_notes=(f"Unofficial personal Orange edition, {meta['version']} ({sha[:7]}).\n\n"
         f"Accent: #F74008. Android package and Orange signing certificate retained.\n"
         f"Upstream source: https://github.com/recloudstream/cloudstream/tree/{sha}\n"
+        f"Orange update identifier: {channel}\n"
         "This repository contains the reproducible modifications. This is not an official CloudStream release.\n\n"
         f"APK SHA-256: `{meta['sha256']}`\n\nUpstream release notes:\n"+upstream["body"])[:12000]
     if not release:
-        run("git","push","origin",sha+":refs/tags/pre-release")
+        run("git","push","origin",channel+":refs/tags/pre-release")
         release=api(prefix+"/releases","POST",{"tag_name":"pre-release","name":"CloudStream Orange prerelease","body":public_notes,"draft":False,"prerelease":True})
-    apk_name=f"CloudStream-Orange-{sha[:7]}.apk";meta_name=f"build-info-{sha[:7]}.json"
+    apk_name=f"CloudStream-Orange-{channel[:7]}.apk";meta_name=f"build-info-{channel[:7]}.json"
     # If a retry left the new asset, reuse it only when its server digest and type match.
     def ensure(name,ctype,data):
         available=api(prefix+"/releases/"+str(release["id"]))["assets"]
@@ -77,11 +81,11 @@ def main():
     for a in current["assets"]:
         if a["id"] not in {new["id"],mi["id"]} and (a["name"].endswith(".apk") or a["name"].startswith("build-info-")):
             api(prefix+"/releases/assets/"+str(a["id"]),"DELETE")
-    run("git","push","--force","origin",sha+":refs/tags/pre-release")
+    run("git","push","--force","origin",channel+":refs/tags/pre-release")
     api(prefix+"/releases/"+str(release["id"]),"PATCH",{"name":"CloudStream Orange prerelease","body":public_notes,"prerelease":True})
     final=api(prefix+"/releases/tags/pre-release")
     apk_assets=[a for a in final["assets"] if a["content_type"]=="application/vnd.android.package-archive"]
-    if len(apk_assets)!=1 or apk_assets[0]["id"]!=new["id"] or api(prefix+"/git/ref/tags/pre-release")["object"]["sha"]!=sha:
+    if len(apk_assets)!=1 or apk_assets[0]["id"]!=new["id"] or api(prefix+"/git/ref/tags/pre-release")["object"]["sha"]!=channel:
         raise RuntimeError("Published channel failed final validation")
     print("Published:",apk_assets[0]["browser_download_url"])
 
