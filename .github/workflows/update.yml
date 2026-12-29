@@ -1,0 +1,57 @@
+name: CloudStream Orange prerelease
+"on":
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */6 * * *'
+permissions:
+  contents: write
+concurrency:
+  group: cloudstream-orange-publish
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install verified build dependency
+        run: python -m pip install 'cryptography==46.0.4'
+      - name: Find and verify upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cs-build"
+          python scripts/upstream.py "$RUNNER_TEMP/cs-build"
+      - name: Build with the existing Orange signing certificate
+        if: env.CS_BUILD_NEEDED == 'true'
+        env:
+          CS_SIGNING_P12_B64: ${{ secrets.CS_SIGNING_P12_B64 }}
+          CS_SIGNING_PASSWORD: ${{ secrets.CS_SIGNING_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          python scripts/patch_apk.py "$RUNNER_TEMP/cs-build/upstream.apk" "$RUNNER_TEMP/cs-build/app-prerelease-release.apk" --repo "$GITHUB_REPOSITORY" --revision "$CS_REVISION" --metadata "$RUNNER_TEMP/cs-build/build-info.json"
+          # Independent Android SDK verifier. Never publish if missing or failing.
+          tools_dir="$(find "${ANDROID_HOME:?Android SDK unavailable}/build-tools" -maxdepth 2 -name apksigner -printf '%h\n' | sort -V | tail -1)"
+          test -n "$tools_dir"
+          "$tools_dir/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/cs-build/app-prerelease-release.apk" | tee "$RUNNER_TEMP/cs-build/cert.txt"
+          grep -q 'Verified using v2 scheme.*true' "$RUNNER_TEMP/cs-build/cert.txt"
+          grep -qi '8d68b0c88ffef812851b212efb80bbc696b7232c7289cf1b0e7afb5335627f5c' "$RUNNER_TEMP/cs-build/cert.txt"
+          "$tools_dir/zipalign" -c -P 16 4 "$RUNNER_TEMP/cs-build/app-prerelease-release.apk"
+      - name: Publish the verified build
+        if: env.CS_BUILD_NEEDED == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/publish.py "$RUNNER_TEMP/cs-build"
