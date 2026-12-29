@@ -1,0 +1,11 @@
+# Never commit signing material or local builds.
+*.p12
+*.jks
+*.keystore
+*.apk
+*.apk.tmp
+*Signing_Kit.zip
+*.env
+PRIVATE_README.txt
+__pycache__/
+build-info*.json
